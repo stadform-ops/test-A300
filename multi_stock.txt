@@ -1,0 +1,306 @@
+# models/multi_stock_predictor.py
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import numpy as np
+import pandas as pd
+from typing import Dict, List, Tuple, Optional
+import warnings
+
+warnings.filterwarnings('ignore')
+
+
+class MultiStockLSTMTransformer(nn.Module):
+    """多股票联合预测的LSTM-Transformer模型"""
+
+    def __init__(self, input_dim: int, num_stocks: int, lstm_hidden: int = 64,
+                 d_model: int = 32, nhead: int = 4, num_layers: int = 2,
+                 output_dim: int = 1, dropout: float = 0.1):
+        super().__init__()
+
+        self.input_dim = input_dim
+        self.num_stocks = num_stocks
+        self.lstm_hidden = lstm_hidden
+
+        # 特征编码器
+        self.feature_encoder = nn.Sequential(
+            nn.Linear(input_dim, lstm_hidden),
+            nn.ReLU(),
+            nn.Dropout(dropout),
+            nn.LayerNorm(lstm_hidden)
+        )
+
+        # 股票特定的LSTM
+        self.stock_lstms = nn.ModuleList([
+            nn.LSTM(
+                input_size=lstm_hidden,
+                hidden_size=lstm_hidden,
+                num_layers=2,
+                batch_first=True,
+                dropout=dropout
+            ) for _ in range(num_stocks)
+        ])
+
+        # Transformer编码器
+        encoder_layer = nn.TransformerEncoderLayer(
+            d_model=lstm_hidden,
+            nhead=nhead,
+            dim_feedforward=lstm_hidden * 4,
+            dropout=dropout
+        )
+        self.transformer = nn.TransformerEncoder(encoder_layer, num_layers=num_layers)
+
+        # 注意力融合层
+        self.cross_attention = nn.MultiheadAttention(
+            embed_dim=lstm_hidden,
+            num_heads=nhead,
+            dropout=dropout,
+            batch_first=False
+        )
+
+        # 预测头
+        self.predictor = nn.Sequential(
+            nn.Linear(lstm_hidden * 2, lstm_hidden),
+            nn.ReLU(),
+            nn.Dropout(dropout),
+            nn.Linear(lstm_hidden, output_dim)
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """
+        前向传播
+        Args:
+            x: 输入特征 [batch_size, num_stocks, seq_len, input_dim]
+        Returns:
+            预测结果 [batch_size, num_stocks]
+        """
+        batch_size, num_stocks, seq_len, input_dim = x.shape
+
+        # 特征编码
+        x_reshaped = x.view(batch_size * num_stocks, seq_len, input_dim)
+        x_encoded = self.feature_encoder(x_reshaped)
+        x_encoded = x_encoded.view(batch_size, num_stocks, seq_len, -1)
+
+        # 股票特定的LSTM处理
+        stock_features = []
+        for s in range(num_stocks):
+            x_stock = x_encoded[:, s, :, :]  # [batch_size, seq_len, lstm_hidden]
+
+            # 通过对应的LSTM
+            lstm_out, _ = self.stock_lstms[s](x_stock)
+            stock_last = lstm_out[:, -1, :]  # 取最后一个时间步
+            stock_features.append(stock_last.unsqueeze(1))
+
+        # 合并股票特征
+        stock_features = torch.cat(stock_features, dim=1)  # [batch_size, num_stocks, lstm_hidden]
+
+        # Transformer处理 (处理股票间的关系)
+        stock_features_reshaped = stock_features.transpose(0, 1)  # [num_stocks, batch_size, lstm_hidden]
+        trans_out = self.transformer(stock_features_reshaped)
+        trans_out = trans_out.transpose(0, 1)  # [batch_size, num_stocks, lstm_hidden]
+
+        # 跨股票注意力
+        attn_input = trans_out.transpose(0, 1)  # [num_stocks, batch_size, lstm_hidden]
+        attn_out, _ = self.cross_attention(attn_input, attn_input, attn_input)
+        attn_out = attn_out.transpose(0, 1)  # [batch_size, num_stocks, lstm_hidden]
+
+        # 合并特征
+        combined_features = torch.cat([trans_out, attn_out], dim=-1)
+
+        # 预测
+        predictions = []
+        for s in range(num_stocks):
+            pred = self.predictor(combined_features[:, s, :])
+            predictions.append(pred)
+
+        predictions = torch.cat(predictions, dim=-1)  # [batch_size, num_stocks]
+
+        return predictions
+
+
+class MultiStockTrainer:
+    """多股票联合预测训练器"""
+
+    def __init__(self, sequence_length: int = 20, batch_size: int = 32,
+                 device: str = 'cuda'):
+        self.sequence_length = sequence_length
+        self.batch_size = batch_size
+        self.device = device
+        self.model = None
+
+    def prepare_multi_stock_data(self, features_df: pd.DataFrame, returns_df: pd.DataFrame):
+        """准备多股票数据（修复版）"""
+        print("    准备多股票数据...")
+
+        try:
+            # 对齐股票
+            stock_codes = [c for c in returns_df.columns if c in features_df.index]
+            if len(stock_codes) < 1:
+                print("    没有共同的股票")
+                return None, None
+
+            returns_subset = returns_df[stock_codes]
+            features_subset = features_df.loc[stock_codes]
+
+            # 检查数据长度
+            if len(returns_subset) < self.sequence_length + 1:
+                print(f"    数据长度不足: {len(returns_subset)} < {self.sequence_length + 1}")
+                return None, None
+
+            # 创建特征和标签
+            X_list, y_list = [], []
+            n_samples = len(returns_subset) - self.sequence_length
+
+            for i in range(min(200, n_samples)):  # 限制样本数量
+                # 获取时间窗口
+                start_idx = i
+                end_idx = i + self.sequence_length
+
+                # 时间序列特征
+                time_series = returns_subset.iloc[start_idx:end_idx].values.T  # [n_stocks, seq_len]
+
+                # 股票特征
+                stock_features = features_subset.values  # [n_stocks, n_features]
+
+                # 组合特征
+                seq_features = []
+                for t in range(self.sequence_length):
+                    # 组合时间点t的所有股票特征
+                    time_feat = time_series[:, t]  # [n_stocks]
+                    stock_feat = stock_features  # [n_stocks, n_features]
+                    # 展平
+                    combined = np.concatenate([time_feat, stock_feat.flatten()])
+                    seq_features.append(combined)
+
+                if seq_features:  # 确保不为空
+                    X_list.append(seq_features)
+                    y_list.append(returns_subset.iloc[end_idx].values)
+
+            if not X_list:
+                print("    没有生成有效的训练样本")
+                return None, None
+
+            X = np.array(X_list, dtype=np.float32)
+            y = np.array(y_list, dtype=np.float32)
+
+            print(f"    数据形状: X={X.shape}, y={y.shape}")
+            return X, y
+
+        except Exception as e:
+            print(f"    数据准备失败: {e}")
+            return None, None
+
+    def train(self, features_df: pd.DataFrame, returns_df: pd.DataFrame,
+              n_epochs: int = 50, lr: float = 0.001) -> Dict:
+        """训练多股票联合预测模型"""
+        print(f"🚀 开始训练多股票联合预测模型")
+
+        # 准备数据
+        X, y = self.prepare_multi_stock_data(features_df, returns_df)
+        n_stocks = y.shape[1]
+
+        # 重塑输入: [n_samples, n_stocks, seq_len, n_features_per_stock]
+        n_samples, seq_len, n_features = X.shape
+        n_features_per_stock = n_features // n_stocks
+
+        X_reshaped = X.view(n_samples, seq_len, n_stocks, n_features_per_stock)
+        X_reshaped = X_reshaped.transpose(1, 2)  # [n_samples, n_stocks, seq_len, features_per_stock]
+
+        # 划分数据集
+        split_idx = int(n_samples * 0.7)
+        X_train, y_train = X_reshaped[:split_idx], y[:split_idx]
+        X_val, y_val = X_reshaped[split_idx:], y[split_idx:]
+
+        print(f"   训练样本: {len(X_train)}")
+        print(f"   验证样本: {len(X_val)}")
+        print(f"   每股票特征数: {n_features_per_stock}")
+
+        # 初始化模型
+        self.model = MultiStockLSTMTransformer(
+            input_dim=n_features_per_stock,
+            num_stocks=n_stocks,
+            lstm_hidden=64,
+            d_model=32,
+            nhead=4,
+            num_layers=2,
+            output_dim=1,
+            dropout=0.2
+        ).to(self.device)
+
+        # 优化器
+        optimizer = torch.optim.Adam(self.model.parameters(), lr=lr, weight_decay=1e-4)
+        criterion = nn.MSELoss()
+
+        history = {'train_loss': [], 'val_loss': []}
+        best_val_loss = float('inf')
+
+        for epoch in range(n_epochs):
+            # 训练
+            self.model.train()
+            train_loss = 0
+
+            for i in range(0, len(X_train), self.batch_size):
+                batch_end = min(i + self.batch_size, len(X_train))
+                batch_size_actual = batch_end - i
+
+                X_batch = X_train[i:batch_end].to(self.device)
+                y_batch = y_train[i:batch_end].to(self.device)
+
+                optimizer.zero_grad()
+                outputs = self.model(X_batch)
+                loss = criterion(outputs, y_batch)
+                loss.backward()
+
+                # 梯度裁剪
+                torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=1.0)
+                optimizer.step()
+
+                train_loss += loss.item() * batch_size_actual
+
+            train_loss /= len(X_train)
+
+            # 验证
+            self.model.eval()
+            val_loss = 0
+            with torch.no_grad():
+                for i in range(0, len(X_val), self.batch_size):
+                    batch_end = min(i + self.batch_size, len(X_val))
+                    batch_size_actual = batch_end - i
+
+                    X_batch = X_val[i:batch_end].to(self.device)
+                    y_batch = y_val[i:batch_end].to(self.device)
+
+                    outputs = self.model(X_batch)
+                    loss = criterion(outputs, y_batch)
+                    val_loss += loss.item() * batch_size_actual
+
+            val_loss /= len(X_val)
+
+            history['train_loss'].append(train_loss)
+            history['val_loss'].append(val_loss)
+
+            if (epoch + 1) % 10 == 0 or epoch < 5:
+                # 计算预测相关性
+                with torch.no_grad():
+                    sample_preds = self.model(X_val[:10].to(self.device))
+                    sample_true = y_val[:10].to(self.device)
+                    corr = torch.corrcoef(torch.stack([sample_preds.flatten(), sample_true.flatten()]))[0, 1]
+
+                print(f"   Epoch {epoch + 1:3d}/{n_epochs} | "
+                      f"Train Loss: {train_loss:.6f} | "
+                      f"Val Loss: {val_loss:.6f} | "
+                      f"预测相关性: {corr:.4f}")
+
+            # 保存最佳模型
+            if val_loss < best_val_loss:
+                best_val_loss = val_loss
+                torch.save({
+                    'epoch': epoch,
+                    'model_state_dict': self.model.state_dict(),
+                    'val_loss': val_loss
+                }, "./models/saved/multi_stock_best.pth")
+
+        print(f"✅ 多股票联合预测训练完成")
+        print(f"   最佳验证损失: {best_val_loss:.6f}")
+
+        return history

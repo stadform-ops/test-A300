@@ -1,0 +1,135 @@
+# 数据管道配置
+data_pipeline:
+  # 数据处理设置
+  max_stocks: 300
+  test_mode: false
+  save_processed_data: true
+  
+  # 文件设置
+  processed_filename: "stock_returns.csv"
+  features_filename: "features_grouped.csv"
+  embeddings_filename: "asset_embeddings.npy"
+  
+  # 数据源设置
+  data_sources:
+    - "data/raw/沪深300数据_baostock/汇总数据"
+    - "data/raw/沪深300数据_baostock/历史数据"
+    - "data/raw"
+  
+  # 数据列映射
+  column_mapping:
+    date: ["date", "日期", "交易日期", "时间", "datetime"]
+    close: ["close", "收盘", "收盘价", "收盘价(元)"]
+    open: ["open", "开盘", "开盘价", "开盘价(元)"]
+    high: ["high", "最高", "最高价", "最高价(元)"]
+    low: ["low", "最低", "最低价", "最低价(元)"]
+    volume: ["volume", "成交量", "成交数量", "成交数量(手)"]
+  
+  # 编码设置
+  encodings: ["utf-8", "gbk", "gb2312", "latin1"]
+  
+  # 股票代码过滤
+  stock_code_pattern: "^[0-9]{6}$"
+  
+  # 时间范围
+  date_range:
+    start: "2020-01-01"
+    end: "2026-12-31"
+  
+  # 收益率计算
+  returns:
+    method: "simple"  # simple 或 log
+    dropna: true
+    fill_method: "ffill"  # ffill, bfill, 或 none
+  
+  # 日志设置
+  logging:
+    level: "INFO"
+    format: "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
+    file: "logs/data_pipeline.log"
+    
+# 特征工程配置
+feature_engineering:
+  # 技术指标
+  technical_indicators:
+    enabled: true
+    indicators:
+      - "sma"  # 简单移动平均
+      - "ema"  # 指数移动平均
+      - "rsi"  # 相对强弱指数
+      - "macd" # 移动平均收敛散度
+      - "bollinger_bands"  # 布林带
+      - "stochastic"  # 随机指标
+    
+    # 参数
+    periods: [5, 10, 20, 30, 60]
+    rsi_period: 14
+    macd_fast: 12
+    macd_slow: 26
+    macd_signal: 9
+    bollinger_period: 20
+    bollinger_std: 2
+  
+  # 特征选择
+  feature_selection:
+    enabled: true
+    method: "pca"  # pca, correlation, variance
+    n_components: 0.95
+    max_features: 50
+    variance_threshold: 0.01
+  
+  # 标准化
+  scaling:
+    enabled: true
+    method: "standard"  # standard, minmax, robust
+    
+# 模型训练配置
+model_training:
+  # 数据分割
+  train_test_split: 0.7
+  validation_split: 0.2
+  
+  # 序列长度
+  sequence_length: 20
+  
+  # 批次大小
+  batch_size: 32
+  
+  # 设备
+  device: "cuda"  # cuda 或 cpu
+  
+  # 训练轮数
+  epochs: 50
+  
+  # 学习率
+  learning_rate: 0.001
+  
+  # 早停
+  early_stopping:
+    enabled: true
+    patience: 10
+    min_delta: 0.001
+    
+# 输出配置
+output:
+  # 保存目录
+  save_dir: "data/processed"
+  
+  # 可视化
+  visualization:
+    enabled: true
+    format: "png"
+    dpi: 150
+    figures:
+      - "returns_distribution"
+      - "correlation_matrix"
+      - "portfolio_performance"
+      - "feature_importance"
+  
+  # 报告
+  report:
+    enabled: true
+    format: "json"  # json, csv, excel
+    include_metrics: true
+    include_predictions: true
+    include_weights: true

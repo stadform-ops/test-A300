@@ -1,0 +1,56 @@
+# config/config.yaml
+data:
+  fetch_new_data: false
+  stock_codes_file: "./data/raw/stock_codes.txt"
+  start_date: "2020-01-01"
+  end_date: "2026-02-24"
+  frequency: "d"
+  adjustflag: "2"
+
+features:
+  n_components: 0.95
+  max_features: 50
+  technical_indicators: true
+  feature_selection: true
+  n_selected_features: 30
+
+correlation:
+  window_size: 20
+  embedding_dim: 8
+  threshold: 0.3
+  dynamic_graph: true
+  graph_window: 60
+
+models:
+  hyperparameter_search: false
+  n_epochs: 50
+  batch_size: 32
+  learning_rate: 0.001
+  device: "cuda"
+  models_to_train: ["multi_stock", "dynamic_gnn"]
+
+  param_grid:
+    lstm_transformer:
+      sequence_length: [10, 20, 30]
+      lstm_hidden: [32, 64, 128]
+      d_model: [16, 32, 64]
+      dropout: [0.1, 0.2, 0.3]
+
+    gnn:
+      hidden_dim: [32, 64, 128]
+      num_layers: [1, 2, 3]
+      heads: [2, 4, 8]
+      threshold: [0.2, 0.3, 0.4]
+
+portfolio:
+  risk_free_rate: 0.02
+  max_allocation: 0.3
+  initial_capital: 100000
+  optimization_method: "embedding_enhanced"
+  allow_short: false
+
+visualization:
+  save_figures: true
+  figure_format: "png"
+  figure_dpi: 150
+  show_plots: false
